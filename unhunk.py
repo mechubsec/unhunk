@@ -1,10 +1,19 @@
 """unhunk: take a piece out of your change; does any test notice?"""
 
+import argparse
 import fnmatch
+import functools
+import json
 import os
+import queue
 import re
 import shutil
+import signal
 import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 # -c hooksPath: nothing of the user's may run; literal pathspecs: "a[1].py" is a file name, not a glob.
@@ -12,8 +21,20 @@ GIT = ["git", "-c", "core.hooksPath=/dev/null", "--no-optional-locks", "--litera
 LOCK_FILES = ("*.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "go.sum", "bun.lockb")
 
 
+# Signal numbers received. A list, because appending needs no lock inside a signal handler.
+STOP = []
+
+
 class CannotRun(Exception):
     """unhunk cannot give verdicts; exit code 2."""
+
+
+class Stopped(Exception):
+    """A signal asked us to stop."""
+
+
+class Unremovable(Exception):
+    """This hunk cannot be taken out of the copy, so it gets no verdict."""
 
 
 @dataclass
@@ -36,14 +57,19 @@ class Hunk:
     seconds: float = 0.0
 
 
-def clean_env():
-    """The environment without the GIT_* variables that would point git away from the directory it runs in."""
+@functools.cache
+def repository_variables():
+    """Names of the GIT_* variables that would point git away from the directory it runs in."""
     listed = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, check=True)
-    drop = set(listed.stdout.split()) | {
+    return frozenset(listed.stdout.split()) | {
         "GIT_NAMESPACE", "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_QUARANTINE_PATH",
         "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
     }
-    return {name: value for name, value in os.environ.items() if name not in drop}
+
+
+def clean_env():
+    """The environment without those variables."""
+    return {name: value for name, value in os.environ.items() if name not in repository_variables()}
 
 
 def git(args, cwd, env=None, data=None):
@@ -51,7 +77,8 @@ def git(args, cwd, env=None, data=None):
     result = subprocess.run(GIT + args, cwd=cwd, env=env or clean_env(), input=data, capture_output=True)
     if result.returncode:
         message = result.stderr.decode(errors="replace").strip()
-        raise CannotRun(f"git {args[0]} failed: {message}")
+        command = next(word for word in args if word[0] != "-" and "=" not in word)
+        raise CannotRun(f"git {command} failed: {message}")
     return result.stdout
 
 
@@ -134,22 +161,32 @@ def split_added(lines):
     return [(start, end - start) for start, end in zip(cuts, cuts[1:] + [len(lines)])]
 
 
-def file_hunks(root, base, snapshot, path, status, old_mode, old_oid, new_oid, split):
+def file_hunks(root, path, status, old_mode, old_oid, new_oid, split):
     """Hunks of one changed file, or a string saying why it has none."""
-    patch = git(
-        ["diff", "-U0", "--inter-hunk-context=0", "--no-renames", "--no-relative", "--no-ext-diff",
-         "--no-textconv", "--no-color", base, snapshot, "--", path],
-        root,
-    )
-    headers = re.findall(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", patch, re.MULTILINE)
+    old_blob = git(["cat-file", "blob", old_oid], root) if status != "A" else b""
+    new_blob = git(["cat-file", "blob", new_oid], root) if status != "D" else b""
+    if b"\0" in old_blob[:8000] or b"\0" in new_blob[:8000]:  # git's own test for binary
+        return "binary file"
+    old, new = split_lines(old_blob), split_lines(new_blob)
+    if status == "M":
+        # Blob against blob: a path given to git diff would also match a directory of that name.
+        patch = git(
+            ["diff", "-U0", "--inter-hunk-context=0", "--no-ext-diff", "--no-textconv", "--no-color",
+             old_oid, new_oid],
+            root,
+        )
+        headers = [
+            tuple(int(number) if number else 1 for number in header)
+            for header in re.findall(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", patch, re.MULTILINE)
+        ]
+    elif old or new:  # a new or deleted file is one hunk
+        headers = [(int(bool(old)), len(old), int(bool(new)), len(new))]
+    else:
+        headers = []
     if not headers:
-        is_binary = re.search(rb"^(Binary files |GIT binary patch)", patch, re.MULTILINE)
-        return "binary file" if is_binary else "no lines changed (empty file)"
-    old = split_lines(git(["cat-file", "blob", old_oid], root)) if status != "A" else []
-    new = split_lines(git(["cat-file", "blob", new_oid], root)) if status != "D" else []
+        return "no lines changed (empty file)"
     hunks = []
-    for header in headers:
-        old_line, old_count, new_line, new_count = (int(number) if number else 1 for number in header)
+    for old_line, old_count, new_line, new_count in headers:
         # With a count of 0, git names the line *after which* the other side's lines belong.
         old_start = old_line - 1 if old_count else old_line
         new_start = new_line - 1 if new_count else new_line
@@ -189,7 +226,7 @@ def find_hunks(root, base, snapshot, excludes=(), include_all=False, split=False
         if reason:
             skipped.append((path, reason))
             continue
-        found = file_hunks(root, base, snapshot, path, status, old_mode, old_oid, new_oid, split)
+        found = file_hunks(root, path, status, old_mode, old_oid, new_oid, split)
         if isinstance(found, str):
             skipped.append((path, found))
             continue
@@ -199,3 +236,192 @@ def find_hunks(root, base, snapshot, excludes=(), include_all=False, split=False
             else:
                 skipped.append((f"{path}:{hunk.line}", "only blank lines"))
     return hunks, skipped
+
+
+def run_command(argv, cwd, env, log, timeout):
+    """Run argv in its own process group. Returns the exit code, or None on timeout."""
+    if STOP:
+        raise Stopped
+    with open(log, "wb") as output:
+        try:
+            process = subprocess.Popen(
+                argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        except (FileNotFoundError, PermissionError) as error:
+            # A real outcome (the hunk may be the command itself). Other OSErrors are not a verdict.
+            output.write(f"{error}\n".encode())
+            return 127
+        deadline = time.monotonic() + timeout if timeout else None
+        try:
+            while True:
+                if STOP:
+                    raise Stopped
+                try:
+                    return process.wait(0.05)
+                except subprocess.TimeoutExpired:
+                    if deadline and time.monotonic() > deadline:
+                        return None
+        finally:
+            # Always, so that nothing a run started is still alive during the next one.
+            # shortcut: a child that calls setsid() escapes; use cgroups if that ever matters.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+
+def tail(log, count=20):
+    """The last lines of a log file."""
+    with open(log, "rb") as handle:
+        handle.seek(max(0, os.path.getsize(log) - 20000))
+        return "\n".join(handle.read().decode(errors="replace").splitlines()[-count:])
+
+
+class Copy:
+    """A private clone of the repository at the snapshot. Nothing here writes to the user's checkout."""
+
+    def __init__(self, directory, log, root, snapshot, prefix):
+        self.directory, self.log, self.root, self.snapshot = directory, log, root, snapshot
+        self.cwd = os.path.normpath(os.path.join(directory, prefix))
+        self.setup_files = {}
+        self.last_path = None
+        self.env = clean_env()
+        self.env.update(UNHUNK_SOURCE=root, PYTHONDONTWRITEBYTECODE="1", PWD=self.cwd)
+        self.env.pop("OLDPWD", None)
+        self.remapped = False
+        # An absolute PYTHONPATH into the checkout would import the user's files, not the copy's.
+        # Ignored directories move too: a baseline that then fails is better than testing the checkout.
+        if self.env.get("PYTHONPATH"):
+            entries = self.env["PYTHONPATH"].split(os.pathsep)
+            moved = [self.in_copy(entry) or entry for entry in entries]
+            self.remapped = moved != entries
+            self.env["PYTHONPATH"] = os.pathsep.join(moved)
+
+    def in_copy(self, path):
+        """Where an absolute path into the checkout would be inside the copy, else None."""
+        if not os.path.isabs(path):
+            return None
+        relative = os.path.relpath(os.path.realpath(path), self.root)
+        if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+            return None
+        return os.path.normpath(os.path.join(self.directory, relative))
+
+    def git(self, *args, data=None):
+        # --git-dir and --work-tree: never let discovery walk up into some other repository.
+        where = [f"--git-dir={self.directory}/.git", f"--work-tree={self.directory}"]
+        return git(where + list(args), self.directory, data=data)
+
+    def create(self):
+        """Clone and check out the snapshot."""
+        git(["clone", "-q", "--shared", "--no-checkout", "--origin", "origin", self.root, self.directory], self.root)
+        try:
+            self.git("cat-file", "-e", self.snapshot)
+        except CannotRun:  # a shallow source repository is copied, not shared
+            self.git("fetch", "-q", "origin", self.snapshot)
+        # So that a test which runs `git push` cannot reach the user's repository.
+        self.git("remote", "remove", "origin")
+        self.git("checkout", "-q", "--detach", self.snapshot)
+        if not os.path.isdir(self.cwd):
+            raise CannotRun("the directory you are in has no tracked files, so the copy does not have it")
+
+    def setup(self, command, timeout):
+        """Run --setup, then remember what it made so that reset() keeps it."""
+        if not command:
+            return
+        code = run_command(["/bin/sh", "-c", command], self.cwd, self.env, self.log, timeout)
+        if code != 0:
+            raise CannotRun(f"--setup failed in the copy:\n{tail(self.log)}")
+        made = self.git("ls-files", "-z", "--others", "--exclude-standard", "--directory").split(b"\0")
+        # git clean would delete these; a `node_modules/` ignore rule does not cover a symlink.
+        os.makedirs(os.path.join(self.directory, ".git", "info"), exist_ok=True)
+        with open(os.path.join(self.directory, ".git", "info", "exclude"), "ab") as exclude:
+            for name in filter(None, made):
+                exclude.write(b"\n/" + re.sub(rb"([\\*?\[\] ])", rb"\\\1", name) + b"\n")
+        for name in filter(None, self.git("diff", "--name-only", "-z", "--no-relative").split(b"\0")):
+            target = os.path.join(self.directory, os.fsdecode(name))
+            if os.path.isfile(target) and not os.path.islink(target):
+                with open(target, "rb") as handle:
+                    self.setup_files[target] = handle.read()
+
+    def purge_bytecode(self, path):
+        """Stale .pyc files are matched by mtime in seconds and size, which an edit here can keep."""
+        directory, name = os.path.split(os.path.join(self.directory, path))
+        cache = os.path.join(directory, "__pycache__")
+        if not name.endswith(".py") or not os.path.isdir(cache):
+            return
+        for compiled in os.listdir(cache):
+            if compiled.startswith(name[:-2]) and compiled.endswith(".pyc"):
+                os.unlink(os.path.join(cache, compiled))
+
+    def reset(self):
+        """Back to the snapshot plus whatever --setup did. Ignored build caches stay."""
+        # Delete the file that was edited: git clean leaves a restored file that now matches .gitignore.
+        if self.last_path:
+            target = os.path.join(self.directory, self.last_path)
+            if self.inside(target) and (os.path.isfile(target) or os.path.islink(target)):
+                os.unlink(target)
+        self.git("reset", "-q", "--hard", self.snapshot)
+        self.git("clean", "-qfd")
+        for target, content in self.setup_files.items():
+            with open(target, "wb") as handle:
+                handle.write(content)
+        if self.last_path:
+            self.purge_bytecode(self.last_path)
+            self.last_path = None
+
+    def inside(self, target):
+        """True when the target's directory, symlinks resolved, is in the copy."""
+        copy = os.path.realpath(self.directory)
+        return os.path.commonpath([os.path.realpath(os.path.dirname(target)), copy]) == copy
+
+    def remove(self, hunk):
+        """Take one hunk out of the copy."""
+        target = os.path.join(self.directory, hunk.path)
+        # Never write anywhere but a plain path inside the copy.
+        if not self.inside(target) or os.path.islink(target) or os.path.isdir(target):
+            raise Unremovable("cannot remove: the path is a symlink, a directory or leads outside the copy")
+        if hunk.status == "D" and os.path.lexists(target):
+            raise Unremovable("cannot restore: something in the copy already has that path")
+        self.last_path = hunk.path
+        self.purge_bytecode(hunk.path)
+        if hunk.whole and hunk.status == "A":
+            os.unlink(target)
+            parent = os.path.dirname(target)
+            while parent not in (self.directory, self.cwd) and not os.listdir(parent):
+                os.rmdir(parent)
+                parent = os.path.dirname(parent)
+            return
+        if hunk.status == "D":
+            content = self.git("cat-file", "blob", hunk.old_oid)
+        else:
+            lines = split_lines(self.git("cat-file", "blob", f"{self.snapshot}:{hunk.path}"))
+            lines[hunk.new_start:hunk.new_start + hunk.new_count] = hunk.removed
+            content = b"".join(lines)
+        # Through the checkout filters, so that eol and similar attributes apply as they did to the file.
+        oid = self.git("hash-object", "-w", "--no-filters", "--stdin", data=content).decode().strip()
+        content = self.git("cat-file", "--filters", f"--path={hunk.path}", oid)
+        if os.path.exists(target):
+            with open(target, "rb") as handle:
+                if handle.read() == content:
+                    raise Unremovable("removing it does not change the checked-out file")
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+        except (FileExistsError, NotADirectoryError):
+            raise Unremovable("cannot restore: a file is where its directory was") from None
+        with open(target, "wb") as handle:
+            handle.write(content)
+        if hunk.status == "D" and hunk.old_mode == "100755":
+            os.chmod(target, 0o755)
+
+    def check(self, build, command, timeout):
+        """Build and test the copy as it is. Returns a verdict."""
+        if build:
+            code = run_command(["/bin/sh", "-c", build], self.cwd, self.env, self.log, timeout)
+            if code != 0:
+                return "timed out" if code is None else "did not build"
+        code = run_command(command, self.cwd, self.env, self.log, timeout)
+        if code is None:
+            return "timed out"
+        return "UNNOTICED" if code == 0 else "noticed"
