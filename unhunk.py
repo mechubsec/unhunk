@@ -425,3 +425,254 @@ class Copy:
         if code is None:
             return "timed out"
         return "UNNOTICED" if code == 0 else "noticed"
+
+
+def printable(text):
+    """Repository content on a terminal: no control characters, nothing that fails to encode."""
+    text = text.encode("utf-8", "replace").decode()
+    return "".join(c if c.isprintable() or c == "\t" else "?" for c in text)
+
+
+def decode_lines(lines):
+    """Hunk lines as text, without their line endings."""
+    return [line.rstrip(b"\r\n").decode(errors="replace") for line in lines]
+
+
+def paint(text, code):
+    """ANSI colour, on a terminal only."""
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
+        return text
+    return f"\x1b[{code}m{text}\x1b[0m"
+
+
+def parse_args(argv):
+    """Options before the first --, the test command after it."""
+    parser = argparse.ArgumentParser(
+        prog="unhunk", usage="unhunk [options] -- COMMAND [ARG...]",
+        description="Remove each hunk of a git change in turn and report the ones no test notices.",
+    )
+    parser.add_argument("--base", metavar="REV", help="compare against REV (default: merge-base with the default branch)")
+    parser.add_argument("--setup", metavar="CMD", help="shell command run once in each copy")
+    parser.add_argument("--build", metavar="CMD", help='shell command run before the tests; failure means "did not build"')
+    parser.add_argument("--exclude", metavar="GLOB", action="append", default=[], help="skip matching paths (repeatable)")
+    parser.add_argument("--all", action="store_true", help="also test hunks in test files, docs and lock files")
+    parser.add_argument("--split", action="store_true", help="split added blocks at blank lines")
+    parser.add_argument("-j", metavar="N", type=int, default=1, help="copies to run in parallel (default 1)")
+    parser.add_argument("--timeout", metavar="SEC", type=float, help="per run (default: max(60, 5 x baseline))")
+    parser.add_argument("--json", action="store_true", help="JSON report on stdout, progress on stderr")
+    cut = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:cut])
+    args.command = argv[cut + 1:]
+    if not args.command:
+        parser.error("give the test command after --")
+    if args.j < 1 or (args.timeout is not None and args.timeout <= 0):
+        parser.error("-j and --timeout must be positive")
+    return args
+
+
+def run(args, scratch):
+    """Find the hunks, check the unmodified copy, then remove each hunk in turn. Returns the exit code."""
+    progress = sys.stderr if args.json else sys.stdout
+
+    def say(text):
+        print(text, file=progress, flush=True)
+
+    warnings = []
+
+    def warn(text):
+        warnings.append(text)
+        print(f"warning: {text}", file=sys.stderr, flush=True)
+
+    here = git(["rev-parse", "--show-toplevel", "--show-prefix"], os.getcwd()).split(b"\n")
+    root, prefix = os.path.realpath(os.fsdecode(here[0])), os.fsdecode(here[1])
+    if os.path.commonpath([root, os.path.realpath(scratch)]) == root:
+        raise CannotRun("the temporary directory is inside your repository; set TMPDIR elsewhere")
+
+    base = resolve_base(root, args.base)
+    snapshot = take_snapshot(root, scratch)
+    if git(["ls-files", "-z", "--others", "--exclude-standard"], root):
+        warn("untracked files are not included; `git add` includes them")
+    if not git(["diff", "--raw", "--no-relative", "--ignore-submodules=none", base, snapshot], root):
+        raise CannotRun("no changes to check. To check your last commit: --base HEAD~1")
+    hunks, skipped = find_hunks(root, base, snapshot, args.exclude, args.all, args.split)
+
+    baseline, trusted = None, True
+    if hunks:
+        jobs = min(args.j, len(hunks))
+        copies = [
+            Copy(os.path.join(scratch, f"copy{i}"), os.path.join(scratch, f"log{i}"), root, snapshot, prefix)
+            for i in range(jobs)
+        ]
+        first = copies[0]
+        if first.remapped:
+            warn("PYTHONPATH entries pointing into your checkout now point into the copy")
+        say("checking the unmodified copy")
+        first.create()
+        for argument in args.command[1:]:
+            moved = first.in_copy(argument)
+            if moved and os.path.exists(moved):
+                warn(f"{argument} is in your checkout, so it is not the copy that gets tested; use a relative path")
+        first.setup(args.setup, args.timeout)
+        started = time.monotonic()
+        verdict = first.check(args.build, args.command, args.timeout)
+        baseline = time.monotonic() - started
+        if verdict != "UNNOTICED":
+            raise CannotRun(
+                f"the tests do not pass on the unmodified copy ({verdict}):\n{tail(first.log)}\n\n"
+                "Ignored files (node_modules, .venv, build output) are not in the copy. Make them with --setup, e.g.\n"
+                "  --setup 'ln -s \"$UNHUNK_SOURCE/node_modules\" .'"
+            )
+        timeout = args.timeout or max(60, 5 * baseline)
+        estimate = baseline * (len(hunks) + 1) / jobs
+        say(f"{len(hunks)} hunks to test, about {estimate:.0f}s")
+        unremovable, used = run_hunks(args, copies, hunks, timeout, say)
+        skipped += unremovable
+        hunks = [hunk for hunk in hunks if hunk.verdict]
+
+        # A flaky suite or state left in a copy would make every later hunk look noticed.
+        if any(h.verdict in ("noticed", "timed out", "did not build") for h in hunks):
+            for copy in used:
+                copy.reset()
+                if copy.check(args.build, args.command, timeout) != "UNNOTICED":
+                    trusted = False
+                    warn('the unmodified copy no longer passes, so "noticed" cannot be trusted '
+                         "(flaky tests, or state left behind by an earlier run)")
+                    break
+
+    return report(args, base, snapshot, baseline, hunks, skipped, warnings, trusted)
+
+
+def run_hunks(args, copies, hunks, timeout, say):
+    """Give every hunk a verdict. Returns (unremovable hunks as skips, copies that were used)."""
+    free = queue.Queue()
+    for copy in copies:
+        free.put(copy)
+    skipped, used = [], set()
+
+    def one(hunk):
+        copy = free.get()
+        try:
+            if STOP:
+                raise Stopped
+            if copy not in used:
+                if not os.path.isdir(copy.directory):
+                    copy.create()
+                    copy.setup(args.setup, args.timeout)
+                used.add(copy)
+            copy.reset()
+            started = time.monotonic()
+            try:
+                copy.remove(hunk)
+            except Unremovable as error:
+                skipped.append((f"{hunk.path}:{hunk.line}", str(error)))
+                return hunk
+            hunk.verdict = copy.check(args.build, args.command, timeout)
+            hunk.seconds = time.monotonic() - started
+            return hunk
+        finally:
+            free.put(copy)
+
+    with ThreadPoolExecutor(len(copies)) as pool:
+        futures = [pool.submit(one, hunk) for hunk in hunks]
+        try:
+            for done, future in enumerate(as_completed(futures), 1):
+                hunk = future.result()
+                verdict = hunk.verdict or "skipped"
+                colour = "31" if verdict == "UNNOTICED" else "32" if hunk.verdict else "33"
+                shown = paint(f"{verdict:<13}", colour) if not args.json else f"{verdict:<13}"
+                say(f"[{done}/{len(hunks)}] {shown} {printable(hunk.path)}:{hunk.line} ({hunk.seconds:.1f}s)")
+        except BaseException:
+            STOP.append(0)  # make the other workers give up
+            pool.shutdown(cancel_futures=True)
+            raise
+    return skipped, used
+
+
+def report(args, base, snapshot, baseline, hunks, skipped, warnings, trusted):
+    """Print the text or JSON report and return the exit code."""
+    counts = {name: sum(h.verdict == name for h in hunks)
+              for name in ("noticed", "did not build", "timed out", "UNNOTICED")}
+    unnoticed = [h for h in hunks if h.verdict == "UNNOTICED"]
+    nothing_noticed = None
+    if len(hunks) >= 2 and unnoticed and not counts["noticed"] and not counts["timed out"]:
+        nothing_noticed = ("no hunk was noticed. The command may be testing your checkout rather than the copy, "
+                           "for example through an editable install or an absolute path")
+        warnings.append(nothing_noticed)
+    code = 1 if unnoticed else 0 if trusted else 2
+
+    if args.json:
+        print(json.dumps({
+            "base": base, "snapshot": snapshot, "command": args.command,
+            "baseline_seconds": None if baseline is None else round(baseline, 3),
+            "hunks": [{"path": h.path, "line": h.line, "verdict": h.verdict, "seconds": round(h.seconds, 3),
+                       "removed": decode_lines(h.removed), "added": decode_lines(h.added)} for h in hunks],
+            "skipped": [{"path": path, "reason": reason} for path, reason in skipped],
+            "summary": {"hunks": len(hunks), "noticed": counts["noticed"], "did_not_build": counts["did not build"],
+                        "timed_out": counts["timed out"], "unnoticed": counts["UNNOTICED"],
+                        "skipped": len(skipped), "warnings": warnings},
+        }, indent=2))
+        return code
+
+    for hunk in unnoticed:
+        print(f"\n{paint('UNNOTICED', '31')} {printable(hunk.path)}:{hunk.line}")
+        lines = [f"-{text}" for text in decode_lines(hunk.removed)] + [f"+{text}" for text in decode_lines(hunk.added)]
+        for text in lines[:8]:
+            print(f"  {printable(text)}")
+        if len(lines) > 8:
+            print(f"  ... {len(lines) - 8} more lines")
+    if nothing_noticed:
+        print(f"\nwarning: {nothing_noticed}")
+    if skipped:
+        print(f"\nskipped {len(skipped)}:")
+        for reason in sorted({reason for _path, reason in skipped}):
+            paths = [path for path, why in skipped if why == reason]
+            more = f" and {len(paths) - 3} more" if len(paths) > 3 else ""
+            print(f"  {len(paths)} {reason}: {printable(', '.join(paths[:3]))}{more}")
+    if hunks and not args.build:
+        print("\nwithout --build, a compile error counts as noticed")
+    if not hunks:
+        print("\nnothing to test: no hunk got a verdict")
+        return code
+    print(f"\n{len(unnoticed)} of {len(hunks)} hunks went unnoticed ({counts['noticed']} noticed, "
+          f"{counts['did not build']} did not build, {counts['timed out']} timed out).")
+    return code
+
+
+def remove_tree(path):
+    """Delete the temporary directory, including anything a test left read-only."""
+    for current, directories, _files in os.walk(path):
+        for name in directories:
+            inner = os.path.join(current, name)
+            if not os.path.islink(inner):
+                os.chmod(inner, 0o700)
+    shutil.rmtree(path, ignore_errors=True)
+    if os.path.exists(path):
+        print(f"warning: could not remove {path}", file=sys.stderr)
+
+
+def main(argv=None):
+    """Entry point. Returns 0, 1, 2 or 128 + the signal number."""
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="backslashreplace")
+    STOP.clear()
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(number) != signal.SIG_IGN or number == signal.SIGINT:
+            signal.signal(number, lambda received, _frame: STOP.append(received))
+    scratch = tempfile.mkdtemp(prefix="unhunk-")
+    try:
+        code = run(args, scratch)
+    except Stopped:
+        code = 2
+    except (CannotRun, OSError) as error:
+        code = 2
+        if not any(STOP):  # a signal also breaks git calls; say nothing then
+            print(f"unhunk: {error}", file=sys.stderr)
+    finally:
+        remove_tree(scratch)
+    received = next((number for number in STOP if number), None)
+    return 128 + received if received else code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
