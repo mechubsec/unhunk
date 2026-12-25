@@ -140,6 +140,34 @@ class SafetyTest(CommandTest):
         self.assertEqual(self.verdicts()[1],
                          {".gitignore:1": "UNNOTICED", "gen.cfg:1": "noticed", "z.py:1": "UNNOTICED"})
 
+    def test_restored_directory_that_is_now_ignored_does_not_leak_into_later_runs(self):
+        self.commit({"build/deep/old.py": "old\n", "z.py": "v = 0\n",
+                     "check.py": "import os\nassert not os.path.exists('build')\n"})
+        self.git("rm", "-q", "build/deep/old.py")
+        self.write(".gitignore", "build/\n")
+        self.write("z.py", "v = 1\n")
+        self.git("add", "-A")
+        self.assertEqual(self.verdicts()[1],
+                         {".gitignore:1": "UNNOTICED", "build/deep/old.py:1": "noticed", "z.py:1": "UNNOTICED"})
+
+    def test_empty_directory_made_by_setup_survives_a_restored_file(self):
+        self.commit({"build/old.py": "old\n", "z.py": "v = 0\n",
+                     "check.py": "import os\nassert os.path.isdir('build')\n"})
+        self.git("rm", "-q", "build/old.py")
+        self.write(".gitignore", "build/\n")
+        self.write("z.py", "v = 1\n")
+        self.git("add", "-A")
+        self.assertEqual(self.verdicts("--setup", "mkdir -p build")[1],
+                         {".gitignore:1": "UNNOTICED", "build/old.py:1": "UNNOTICED", "z.py:1": "UNNOTICED"})
+
+    def test_command_itself_in_the_checkout_is_warned_about(self):
+        self.commit({"check.sh": "#!/bin/sh\n", "m.py": "v = 0\n"})
+        (self.root / "check.sh").chmod(0o755)
+        self.commit()
+        self.write("m.py", "v = 1\n")
+        result = self.unhunk(command=(str(self.root / "check.sh"),))
+        self.assertIn("check.sh is in your checkout", result.stderr)
+
     def test_argument_pointing_into_the_checkout_is_warned_about(self):
         self.commit({"check.py": "", "m.py": "v = 0\n"})
         self.write("m.py", "v = 1\n")

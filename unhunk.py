@@ -295,6 +295,7 @@ class Copy:
         self.cwd = os.path.normpath(os.path.join(directory, prefix))
         self.setup_files = {}
         self.last_path = None
+        self.made_directories = []
         self.env = clean_env()
         self.env.update(UNHUNK_SOURCE=root, PYTHONDONTWRITEBYTECODE="1", PWD=self.cwd)
         self.env.pop("OLDPWD", None)
@@ -369,8 +370,15 @@ class Copy:
         # Delete the file that was edited: git clean leaves a restored file that now matches .gitignore.
         if self.last_path:
             target = os.path.join(self.directory, self.last_path)
-            if self.inside(target) and (os.path.isfile(target) or os.path.islink(target)):
-                os.unlink(target)
+            if self.inside(target):
+                if os.path.isfile(target) or os.path.islink(target):
+                    os.unlink(target)
+                for directory in self.made_directories:
+                    try:
+                        os.rmdir(directory)
+                    except OSError:
+                        pass  # gone already, or a run left files there
+        self.made_directories = []
         self.git("reset", "-q", "--hard", self.snapshot)
         self.git("clean", "-qfd")
         for target, (content, mode) in self.setup_files.items():
@@ -416,6 +424,10 @@ class Copy:
             with open(target, "rb") as handle:
                 if handle.read() == content:
                     raise Unremovable("removing it does not change the checked-out file")
+        parent = os.path.dirname(target)
+        while not os.path.lexists(parent):
+            self.made_directories.append(parent)
+            parent = os.path.dirname(parent)
         try:
             os.makedirs(os.path.dirname(target), exist_ok=True)
         except (FileExistsError, NotADirectoryError):
@@ -518,7 +530,7 @@ def run(args, scratch):
             warn("PYTHONPATH entries pointing into your checkout now point into the copy")
         say("checking the unmodified copy")
         first.create()
-        for argument in args.command[1:]:
+        for argument in args.command:
             moved = first.in_copy(argument)
             if moved and os.path.exists(moved):
                 warn(f"{argument} is in your checkout, so it is not the copy that gets tested; use a relative path")
