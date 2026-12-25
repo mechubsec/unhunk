@@ -99,16 +99,18 @@ class VerdictTest(CommandTest):
         })
 
     def test_same_size_edit_is_noticed(self):
-        self.commit({"v.py": "x = 1\n", "w.py": "y = 1\n",
-                     "check.py": "from v import x\nfrom w import y\nassert x == 2 and y == 2\n"})
+        # The command pins the mtime, as if checkout and edit fell in the same second. Then only
+        # the source size and mtime tell Python whether --setup's bytecode is stale: both match.
+        self.commit({"v.py": "x = 1\n", "w.py": "y = 1\n", "check.py": (
+            "import os\n"
+            "assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'\n"
+            "os.utime('v.py', (1000, 1000)); os.utime('w.py', (1000, 1000))\n"
+            "from v import x\nfrom w import y\nassert x == 2 and y == 2\n")})
         self.write("v.py", "x = 2\n")
         self.write("w.py", "y = 2\n")
-        # Bytecode made by --setup carries the mtime and size of the checked out file.
-        stamp = "import os, py_compile\nfor f in ('v.py', 'w.py'):\n    os.utime(f, (1000, 1000)); py_compile.compile(f)\n"
-        self.write("stamp.py", stamp)
-        self.git("add", "stamp.py")
-        code, verdicts = self.verdicts("--exclude", "stamp.py")
-        self.assertEqual((code, verdicts), (0, {"v.py:1": "noticed", "w.py:1": "noticed"}))
+        setup = (f"{PY} -c 'import os, py_compile\n"
+                 "for f in (\"v.py\", \"w.py\"): os.utime(f, (1000, 1000)); py_compile.compile(f)'")
+        self.assertEqual(self.verdicts("--setup", setup), (0, {"v.py:1": "noticed", "w.py:1": "noticed"}))
 
     def test_build_separates_did_not_build(self):
         self.commit({"calc.py": "def f():\n    return 1\n", "check.py": "import calc\n"})
