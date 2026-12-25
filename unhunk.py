@@ -17,7 +17,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 # -c hooksPath: nothing of the user's may run; literal pathspecs: "a[1].py" is a file name, not a glob.
-GIT = ["git", "-c", "core.hooksPath=/dev/null", "--no-optional-locks", "--literal-pathspecs"]
+GIT = [
+    "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",  # no daemon left in a copy
+    "--no-optional-locks", "--literal-pathspecs",
+]
 LOCK_FILES = ("*.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "go.sum", "bun.lockb")
 
 
