@@ -1,4 +1,9 @@
-<p align="center"><img src="mechub-mark.svg" width="64"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="mechub-mark.svg">
+    <img src="mechub-mark-light.svg" width="64" alt="mechub mark">
+  </picture>
+</p>
 
 # unhunk
 
@@ -15,7 +20,7 @@ refs or git config. It runs your suite once per hunk, plus once before and once 
 
 Needs Python 3.11 or newer and git. Linux and other POSIX systems.
 
-    uvx --from git+https://github.com/fastrevmd-lab/unhunk unhunk -- pytest
+    uvx --from git+https://github.com/mechubsec/unhunk unhunk -- pytest
 
 ## Usage
 
