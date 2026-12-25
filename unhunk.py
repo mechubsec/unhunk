@@ -518,7 +518,8 @@ def run(args, scratch):
         baseline = time.monotonic() - started
         if verdict != "UNNOTICED":
             raise CannotRun(
-                f"the tests do not pass on the unmodified copy ({verdict}):\n{tail(first.log)}\n\n"
+                f"the tests do not pass on the unmodified copy "
+                f"({'failed' if verdict == 'noticed' else verdict}):\n{tail(first.log)}\n\n"
                 "Ignored files (node_modules, .venv, build output) are not in the copy. Make them with --setup, e.g.\n"
                 "  --setup 'ln -s \"$UNHUNK_SOURCE/node_modules\" .'"
             )
