@@ -195,6 +195,29 @@ class SafetyTest(CommandTest):
         self.assertEqual(os.listdir(self.tmp), [])
         self.assertFalse(alive(int(pidfile.read_text())))
 
+    def test_never_writes_through_a_symlink_out_of_the_copy(self):
+        outside = self.tmp.parent / "outside"
+        outside.mkdir()
+        self.commit({"d/x.py": "x = 1\n", "check.py": ""})
+        (self.root / "d/x.py").unlink()
+        (self.root / "d").rmdir()
+        (self.root / "d").symlink_to(outside)
+        self.commit()
+        _result, report = self.report("--base", "HEAD~1")
+        self.assertEqual(os.listdir(outside), [])
+        self.assertIn(("d/x.py:1", True), [(s["path"], "cannot remove" in s["reason"]) for s in report["skipped"]])
+
+    def test_restored_script_is_executable_and_names_are_safe_to_print(self):
+        self.commit({"run.sh": "#!/bin/sh\n", "check.py": "import os\nassert not os.access('run.sh', os.X_OK)\n"})
+        (self.root / "run.sh").chmod(0o755)
+        self.commit()
+        (self.root / "run.sh").unlink()
+        self.write("esc\x1b[2J.py", "v = 1\n")
+        self.git("add", "-A")
+        result = self.unhunk("--base", "HEAD")
+        self.assertIn("noticed       run.sh:1", result.stdout)
+        self.assertNotIn("\x1b", result.stdout)
+
     def test_linked_worktree(self):
         self.commit({"calc.py": CALC, "check.py": CHECK_DOUBLE})
         linked = self.tmp.parent / "linked"
