@@ -1,0 +1,207 @@
+"""The guarantees: the checkout is untouched, nothing is left behind, no run affects another."""
+
+import os
+import signal
+import subprocess
+import time
+import unittest
+
+from tests.repo import UNHUNK
+from tests.test_run import CALC, CALC_NEW, CHECK_DOUBLE, PY, CommandTest
+
+def alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as handle:
+            return handle.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+class SafetyTest(CommandTest):
+    def state(self):
+        status = self.git("status", "--porcelain")  # first: it may rewrite the index read below
+        files = {}
+        for directory, names, filenames in os.walk(self.root):
+            for name in filenames + [n for n in names if os.path.islink(os.path.join(directory, n))]:
+                path = os.path.join(directory, name)
+                if os.path.islink(path):
+                    files[path] = os.readlink(path)
+                    continue
+                if "/.git/objects/" in path:  # `git stash create` adds objects, never refs
+                    continue
+                with open(path, "rb") as handle:
+                    files[path] = (handle.read(), os.stat(path).st_mode)
+        return files, status, self.git("for-each-ref"), self.git("stash", "list")
+
+    def test_staged_unstaged_committed_and_checkout_untouched(self):
+        self.commit({"a.py": "a = 1\n", "b.py": "b = 1\n", "c.py": "c = 1\n",
+                     "check.py": "from a import a\nfrom b import b\nfrom c import c\nassert (a, b, c) == (2, 2, 2)\n",
+                     ".gitignore": "ignored.txt\n"})
+        self.git("checkout", "-q", "-b", "feature")
+        self.write("a.py", "a = 0\n")
+        self.git("stash")
+        self.commit({"a.py": "a = 2\n"})
+        self.write("b.py", "b = 2\n")
+        self.git("add", "b.py")
+        self.write("c.py", "c = 2\n")
+        self.write("untracked.py", "u\n")
+        self.write("ignored.txt", "i\n")
+        os.utime(self.root / "check.py", (1, 1))  # stat-dirty, so a careless git call rewrites the index
+        before = self.state()
+        index = (self.root / ".git/index").read_bytes()
+        result, report = self.report()
+        self.assertEqual((self.root / ".git/index").read_bytes(), index)
+        self.assertEqual(self.state(), before)
+        self.assertEqual([(h["path"], h["verdict"]) for h in report["hunks"]],
+                         [("a.py", "noticed"), ("b.py", "noticed"), ("c.py", "noticed")])
+        self.assertIn("untracked files are not included; `git add` includes them", result.stderr)
+
+    def test_failing_baseline_exits_2(self):
+        self.commit({"a.py": "a = 1\n", ".gitignore": "dep.py\n", "check.py": "import dep\n", "dep.py": ""})
+        self.write("a.py", "a = 2\n")
+        result = self.unhunk()
+        self.assertEqual(result.returncode, 2)
+        for expected in ("do not pass on the unmodified copy", "No module named 'dep'", "--setup", "Ignored files"):
+            self.assertIn(expected, result.stderr)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_empty_diff_exits_2(self):
+        self.commit({"check.py": ""})
+        result = self.unhunk()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--base HEAD~1", result.stderr)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_timeout_kills_grandchildren(self):
+        pidfile = self.tmp.parent / "pid"
+        self.commit({"slow.py": "SLOW = False\n", "check.py": (
+            "import subprocess, sys, time\nfrom slow import SLOW\n"
+            "if SLOW is False:\n"
+            "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"    open({str(pidfile)!r}, 'w').write(str(child.pid))\n"
+            "    time.sleep(60)\n")})
+        self.write("slow.py", "SLOW = True\n")
+        code, verdicts = self.verdicts("--timeout", "1")
+        self.assertEqual((code, verdicts), (0, {"slow.py:1": "timed out"}))
+        self.assertFalse(alive(int(pidfile.read_text())))
+
+    def test_git_variables_and_global_hooks(self):
+        self.commit({"calc.py": CALC, "check.py": CHECK_DOUBLE})
+        self.write("calc.py", CALC_NEW)
+        hooks = self.tmp.parent / "hooks"
+        hooks.mkdir()
+        for name in ("post-checkout", "post-index-change", "reference-transaction"):
+            (hooks / name).write_text("#!/bin/sh\nexit 1\n")
+            (hooks / name).chmod(0o755)
+        config = self.tmp.parent / "gitconfig"
+        config.write_text(f"[core]\n\thooksPath = {hooks}\n")
+        env = {"GIT_DIR": str(self.root / ".git"), "GIT_INDEX_FILE": str(self.root / ".git/index"),
+               "GIT_WORK_TREE": str(self.root), "GIT_CONFIG_GLOBAL": str(config)}
+        before = self.state()
+        self.assertEqual(self.verdicts(env=env), (1, {"calc.py:2": "noticed", "calc.py:6": "UNNOTICED"}))
+        self.assertEqual(self.state(), before)
+
+    def test_absolute_pythonpath_into_the_checkout_is_moved_to_the_copy(self):
+        self.commit({"src/calc.py": CALC, "check.py": CHECK_DOUBLE})
+        self.write("src/calc.py", CALC_NEW)
+        _code, verdicts = self.verdicts(env={"PYTHONPATH": str(self.root / "src")})
+        self.assertEqual(verdicts["src/calc.py:2"], "noticed")
+
+    def test_setup_output_survives_between_hunks(self):
+        """A `deps/` ignore rule does not cover a symlink named deps, so git clean would delete it."""
+        dependency = self.tmp.parent / "deps"
+        dependency.mkdir()
+        (dependency / "lib.py").write_text("")
+        self.commit({".gitignore": "deps/\n", "m.py": "v = 0\n", "n.py": "w = 0\n", "gen.txt": "tracked\n",
+                     "check.py": ("import os\nimport deps.lib\nassert os.path.isdir('out')\n"
+                                  "assert open('gen.txt').read() == 'made\\n'\n")})
+        self.write("m.py", "v = 1\n")
+        self.write("n.py", "w = 1\n")
+        setup = f"ln -s {dependency} deps && mkdir 'out' && echo made > gen.txt"
+        self.assertEqual(self.verdicts("--setup", setup),
+                         (1, {"m.py:1": "UNNOTICED", "n.py:1": "UNNOTICED"}))
+        self.assertEqual(os.listdir(dependency), ["lib.py"])
+
+    def test_leftover_state_is_not_reported_as_a_clean_result(self):
+        self.commit({".gitignore": "cache\n", "m.py": "v = 0\n",
+                     "check.py": "import os\nassert not os.path.exists('cache')\nopen('cache', 'w')\n"})
+        self.write("m.py", "v = 1\n")
+        result, report = self.report()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cannot be trusted", result.stderr)
+
+    def test_restored_file_that_is_now_ignored_does_not_leak_into_later_runs(self):
+        self.commit({"gen.cfg": "old\n", "z.py": "v = 0\n",
+                     "check.py": "import os\nassert not os.path.exists('gen.cfg')\n"})
+        (self.root / "gen.cfg").unlink()
+        self.write(".gitignore", "gen.cfg\n")
+        self.write("z.py", "v = 1\n")
+        self.git("add", "-A")
+        self.assertEqual(self.verdicts()[1],
+                         {".gitignore:1": "UNNOTICED", "gen.cfg:1": "noticed", "z.py:1": "UNNOTICED"})
+
+    def test_argument_pointing_into_the_checkout_is_warned_about(self):
+        self.commit({"check.py": "", "m.py": "v = 0\n"})
+        self.write("m.py", "v = 1\n")
+        result = self.unhunk(command=(PY, str(self.root / "check.py")))
+        self.assertIn("is in your checkout", result.stderr)
+
+    def test_snapshot_failure_and_tmpdir_inside_the_repository_exit_2(self):
+        self.commit({"check.py": "", "m.py": "v = 0\n"})
+        self.write("m.py", "v = 1\n")
+        inside = self.unhunk(env={"TMPDIR": str(self.root)})
+        self.assertEqual(inside.returncode, 2)
+        self.assertIn("inside your repository", inside.stderr)
+        self.write("later.py", "")
+        self.git("add", "-N", "later.py")  # git stash cannot record this; HEAD would drop the edits
+        result = self.unhunk()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("git stash failed", result.stderr)
+
+    def test_file_replaced_by_a_directory_gets_no_verdict(self):
+        self.commit({"thing": "one\n", "check.py": ""})
+        (self.root / "thing").unlink()
+        self.commit({"thing/part.py": "p = 1\n"})
+        result, report = self.report("--base", "HEAD~1")
+        self.assertEqual([h["path"] for h in report["hunks"]], ["thing/part.py"])
+        self.assertIn("cannot remove", report["skipped"][0]["reason"])
+
+    def test_shallow_repository(self):
+        self.commit({"calc.py": CALC, "check.py": CHECK_DOUBLE})
+        self.commit()
+        shallow = self.tmp.parent / "shallow"
+        self.git("clone", "-q", "--depth", "1", f"file://{self.root}", str(shallow))
+        (shallow / "calc.py").write_text(CALC_NEW)
+        self.assertEqual(self.verdicts(cwd=shallow)[0], 1)
+
+    def test_ctrl_c_kills_children_and_cleans_up(self):
+        pidfile = self.tmp.parent / "pid"
+        self.commit({"slow.py": "SLOW = False\n", "check.py": (
+            "import os, time\nfrom slow import SLOW\n"
+            "if SLOW is False:\n"
+            f"    open({str(pidfile)!r} + '.part', 'w').write(str(os.getpid()))\n"
+            f"    os.rename({str(pidfile)!r} + '.part', {str(pidfile)!r})\n"
+            "    time.sleep(60)\n")})
+        self.write("slow.py", "SLOW = True\n")
+        process = subprocess.Popen([PY, UNHUNK, "--", PY, "check.py"], cwd=self.root,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(process.kill)
+        deadline = time.monotonic() + 20
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        process.send_signal(signal.SIGINT)
+        process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 130)
+        self.assertEqual(os.listdir(self.tmp), [])
+        self.assertFalse(alive(int(pidfile.read_text())))
+
+    def test_linked_worktree(self):
+        self.commit({"calc.py": CALC, "check.py": CHECK_DOUBLE})
+        linked = self.tmp.parent / "linked"
+        self.git("worktree", "add", "-q", "-b", "feature", str(linked))
+        (linked / "calc.py").write_text(CALC_NEW)
+        self.assertEqual(self.verdicts(cwd=linked), (1, {"calc.py:2": "noticed", "calc.py:6": "UNNOTICED"}))
+
+
+if __name__ == "__main__":
+    unittest.main()
