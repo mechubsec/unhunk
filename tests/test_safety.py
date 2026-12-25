@@ -152,8 +152,11 @@ class SafetyTest(CommandTest):
         inside = self.unhunk(env={"TMPDIR": str(self.root)})
         self.assertEqual(inside.returncode, 2)
         self.assertIn("inside your repository", inside.stderr)
-        self.write("later.py", "")
-        self.git("add", "-N", "later.py")  # git stash cannot record this; HEAD would drop the edits
+        self.commit()
+        self.git("checkout", "-q", "-b", "side", "HEAD~1")
+        self.commit({"m.py": "v = 2\n"})
+        # git stash cannot record a merge conflict; falling back to HEAD would drop the edits.
+        subprocess.run(["git", "merge", "main"], cwd=self.root, capture_output=True)
         result = self.unhunk()
         self.assertEqual(result.returncode, 2)
         self.assertIn("git stash failed", result.stderr)
@@ -217,6 +220,45 @@ class SafetyTest(CommandTest):
         result = self.unhunk("--base", "HEAD")
         self.assertIn("noticed       run.sh:1", result.stdout)
         self.assertNotIn("\x1b", result.stdout)
+
+    def test_bytecode_cleanup_stays_inside_the_copy(self):
+        self.commit({"a.py": "a = 1\n", "check.py": "from a import a\nassert a == 2\n", ".gitignore": "__pycache__\n"})
+        self.write("a.py", "a = 2\n")
+        self.write("__pycache__/a.cpython-311.pyc", "mine")
+        self.report("--setup", 'ln -s "$UNHUNK_SOURCE/__pycache__" __pycache__')
+        self.assertTrue((self.root / "__pycache__/a.cpython-311.pyc").exists())
+
+    def test_setup_permissions_survive_between_hunks(self):
+        self.commit({"a.cfg": "1\n\n\n1\n", "check.py": "import os\nassert os.access('run.sh', os.X_OK)\n", "run.sh": "#!/bin/sh\n"})
+        self.write("a.cfg", "2\n\n\n2\n")
+        _, report = self.report("--setup", "chmod +x run.sh")
+        self.assertEqual([h["verdict"] for h in report["hunks"]], ["UNNOTICED", "UNNOTICED"])
+
+    def test_a_missing_index_stays_missing(self):
+        self.commit({"a.py": "a = 1\n", "check.py": ""})
+        self.commit({"a.py": "a = 2\n"})
+        (self.root / ".git/index").unlink()
+        self.unhunk("--base", "HEAD~1")
+        self.assertFalse((self.root / ".git/index").exists())
+
+    def test_intent_to_add_files_are_included(self):
+        self.commit({"a.py": "a = 1\n", "check.py": "from new import b\n"})
+        self.write("new.py", "b = 1\n")
+        self.git("add", "-N", "new.py")
+        index = (self.root / ".git/index").read_bytes()
+        _, report = self.report()
+        self.assertEqual([(h["path"], h["verdict"]) for h in report["hunks"]], [("new.py", "noticed")])
+        self.assertEqual((self.root / ".git/index").read_bytes(), index)
+
+    def test_an_untrusted_result_exits_2_even_with_unnoticed_hunks(self):
+        counter = self.tmp.parent / "runs"
+        self.commit({"a.py": "a = 1\n\n\nb = 1\n", "check.py": (
+            f"import os\nwith open({str(counter)!r}, 'a') as f: f.write('x')\n"
+            f"assert os.path.getsize({str(counter)!r}) <= 2\n")})
+        self.write("a.py", "a = 2\n\n\nb = 2\n")
+        result, report = self.report()
+        self.assertEqual([h["verdict"] for h in report["hunks"]], ["UNNOTICED", "noticed"])
+        self.assertEqual(result.returncode, 2)
 
     def test_linked_worktree(self):
         self.commit({"calc.py": CALC, "check.py": CHECK_DOUBLE})

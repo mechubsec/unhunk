@@ -113,10 +113,15 @@ def take_snapshot(root, scratch):
     """A commit holding the tracked files as they are now, staged and unstaged edits included."""
     env = clean_env()
     index = os.path.join(root, os.fsdecode(git(["rev-parse", "--git-path", "index"], root).rstrip(b"\n")))
+    # stash create refreshes the index, so give it a private one.
+    env["GIT_INDEX_FILE"] = os.path.join(scratch, "index")
     if os.path.exists(index):
-        # stash create refreshes the index, so give it a copy. copy2 keeps the mtime that git
-        # relies on to spot same-size edits.
-        env["GIT_INDEX_FILE"] = shutil.copy2(index, os.path.join(scratch, "index"))
+        # copy2 keeps the mtime that git relies on to spot same-size edits.
+        shutil.copy2(index, env["GIT_INDEX_FILE"])
+    # stash create refuses files marked with `git add -N`; these are the only additions a plain diff lists.
+    intended = git(["diff", "--name-only", "-z", "--no-relative", "--no-renames", "--diff-filter=A"], root, env=env)
+    if intended:
+        git(["add", "--pathspec-from-file=-", "--pathspec-file-nul"], root, env=env, data=intended)
     identity = ["-c", "user.name=unhunk", "-c", "user.email=unhunk@localhost"]
     stash = git(identity + ["stash", "create"], root, env=env).decode().strip()
     return stash or rev_parse(root, "HEAD")
@@ -346,13 +351,14 @@ class Copy:
             target = os.path.join(self.directory, os.fsdecode(name))
             if os.path.isfile(target) and not os.path.islink(target):
                 with open(target, "rb") as handle:
-                    self.setup_files[target] = handle.read()
+                    self.setup_files[target] = handle.read(), os.stat(target).st_mode & 0o777
 
     def purge_bytecode(self, path):
         """Stale .pyc files are matched by mtime in seconds and size, which an edit here can keep."""
         directory, name = os.path.split(os.path.join(self.directory, path))
         cache = os.path.join(directory, "__pycache__")
-        if not name.endswith(".py") or not os.path.isdir(cache):
+        # --setup may have linked the cache to the user's own; never delete there.
+        if not name.endswith(".py") or not os.path.isdir(cache) or not self.inside(os.path.join(cache, name)):
             return
         for compiled in os.listdir(cache):
             if compiled.startswith(name[:-2]) and compiled.endswith(".pyc"):
@@ -367,9 +373,10 @@ class Copy:
                 os.unlink(target)
         self.git("reset", "-q", "--hard", self.snapshot)
         self.git("clean", "-qfd")
-        for target, content in self.setup_files.items():
+        for target, (content, mode) in self.setup_files.items():
             with open(target, "wb") as handle:
                 handle.write(content)
+            os.chmod(target, mode)
         if self.last_path:
             self.purge_bytecode(self.last_path)
             self.last_path = None
@@ -602,7 +609,7 @@ def report(args, base, snapshot, baseline, hunks, skipped, warnings, trusted):
         nothing_noticed = ("no hunk was noticed. The command may be testing your checkout rather than the copy, "
                            "for example through an editable install or an absolute path")
         warnings.append(nothing_noticed)
-    code = 1 if unnoticed else 0 if trusted else 2
+    code = 2 if not trusted else 1 if unnoticed else 0
 
     if args.json:
         print(json.dumps({
