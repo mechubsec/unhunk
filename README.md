@@ -1,7 +1,9 @@
+<p align="center"><img src="mechub-mark.svg" width="64" alt="mechub mark"></p>
+
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="mechub-mark.svg">
-    <img src="mechub-mark-light.svg" width="64" alt="mechub mark">
+    <source media="(prefers-color-scheme: dark)" srcset="core-axiom.svg">
+    <img src="core-axiom-light.svg" width="604" alt="Core axiom: Deterministic decides. The model explains. A human approves.">
   </picture>
 </p>
 
