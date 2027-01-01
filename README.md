@@ -116,4 +116,7 @@ code and checks that tests fail, and Revertgate reverts a whole pull request in 
 
 The tool is one file, `unhunk.py`, using the standard library only.
 
+Report vulnerabilities privately through [GitHub's advisory form](https://github.com/mechubsec/unhunk/security/advisories/new),
+not a public issue. See the [security policy](https://github.com/mechubsec/.github/blob/main/SECURITY.md).
+
 Licensed under [MIT](LICENSE).
